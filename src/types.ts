@@ -178,6 +178,7 @@ export interface Snapshot {
   routeNotice: string;
   connectivity: string;
   phase: string;
+  latestHistoryId: string | null;
   version: string;
   devKeyStore: boolean;
   local: LocalLibrary;

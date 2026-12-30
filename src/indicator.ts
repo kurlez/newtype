@@ -1,7 +1,7 @@
 import { routeBadge, routeKind, statusLine, taskbarStripVars, type RouteWords } from "./indicator-layout";
 import { applyLanguage, t, ui } from "./i18n";
 import { previewPhases } from "./preview";
-import { escapeHtml, isPreview, type HistoryEntry, type PhaseEvent, type Snapshot } from "./types";
+import { escapeHtml, isPreview, type PhaseEvent, type Snapshot } from "./types";
 
 const app = document.querySelector<HTMLDivElement>("#app");
 let latestId = "";
@@ -78,17 +78,22 @@ export async function mount(): Promise<void> {
   }
   const { listen } = await import("@tauri-apps/api/event");
   const { invoke } = await import("@tauri-apps/api/core");
+  // A dictation can finish while the initial snapshot is in flight.
+  let historyChanged = false;
+  await listen<string | null>("dictation://latest-history-id", ({ payload }) => {
+    historyChanged = true;
+    setLatest(payload);
+  });
   const snap = await invoke<Snapshot>("dictation_snapshot");
+  if (!historyChanged) {
+    setLatest(snap.latestHistoryId);
+  }
   applyLanguage(snap.settings.uiLanguage || "auto", snap.language || "");
   document.body.dataset.place = snap.settings.indicatorPlace || "floating";
   watchStripSize();
   relabel();
-  await refreshLatest();
   await listen<PhaseEvent>("dictation://phase", (event) => {
     render(event.payload);
-    if (event.payload.phase !== "recording") {
-      void refreshLatest();
-    }
   });
 }
 
@@ -144,10 +149,8 @@ function setTip(selector: string, key: "copy" | "insert" | "history" | "cancel")
   node?.setAttribute("aria-label", t(key));
 }
 
-async function refreshLatest(): Promise<void> {
-  const { invoke } = await import("@tauri-apps/api/core");
-  const rows = await invoke<HistoryEntry[]>("dictation_history");
-  latestId = rows[0]?.id ?? "";
+function setLatest(id: string | null): void {
+  latestId = id ?? "";
   showActions(Boolean(latestId));
 }
 

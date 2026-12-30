@@ -174,6 +174,7 @@ pub struct Snapshot {
     pub route_notice: String,
     pub connectivity: String,
     pub phase: String,
+    pub latest_history_id: Option<String>,
     pub version: String,
     pub dev_key_store: bool,
     pub local: LibraryView,
@@ -380,11 +381,21 @@ impl Dictation {
             route_notice: notice,
             connectivity,
             phase: self.phase.lock().expect("phase").clone(),
+            latest_history_id: self.latest_history_id(),
             version: version_of(app),
             dev_key_store: cfg!(not(any(target_os = "macos", target_os = "windows"))),
             local: self.library_view(),
             language: crate::locale::resolved_tag().into(),
         }
+    }
+
+    fn latest_history_id(&self) -> Option<String> {
+        let history = self.history.lock().expect("history");
+        history.first().map(|entry| entry.id.clone())
+    }
+
+    fn notify_history_change(&self, app: &AppHandle) {
+        let _ = app.emit("dictation://latest-history-id", self.latest_history_id());
     }
 
     pub fn route_label(&self) -> String {
@@ -2188,6 +2199,7 @@ fn remember(
     let removed = history::prune(&mut history, effective.history_retention, now_ms());
     let saved = history::save(&state.history_path, &history);
     drop(history);
+    state.notify_history_change(app);
     for id in removed {
         let _ = std::fs::remove_file(audio_file(&state.history_path, &id));
     }
@@ -3941,8 +3953,11 @@ pub fn history(app: &AppHandle) -> Vec<HistoryEntry> {
     let state = app.state::<Dictation>();
     let words = state.settings.lock().expect("settings").hotwords.clone();
     let mut entries = state.history.lock().expect("history").clone();
-    for entry in &mut entries {
-        let hit = crate::pipeline::hotwords::analyze(&entry.raw, &words);
+    let hits = crate::pipeline::hotwords::analyze_history(
+        entries.iter().map(|entry| entry.raw.as_str()),
+        &words,
+    );
+    for (entry, hit) in entries.iter_mut().zip(hits) {
         entry.dictionary_applied = hit.applied;
         entry.dictionary_possible = hit.possible;
     }
@@ -3956,6 +3971,7 @@ pub fn delete_history(app: &AppHandle, id: &str) -> Result<(), String> {
     history.retain(|entry| entry.id != id);
     let saved = history::save(&state.history_path, &history);
     drop(history);
+    state.notify_history_change(app);
     let _ = std::fs::remove_file(audio);
     saved
 }
@@ -3965,10 +3981,11 @@ pub fn clear_history(app: &AppHandle) -> Result<(), String> {
     let ids: Vec<String> = {
         let mut history = state.history.lock().expect("history");
         let ids = history.iter().map(|entry| entry.id.clone()).collect();
+        history::save(&state.history_path, &[])?;
         history.clear();
-        history::save(&state.history_path, &history)?;
         ids
     };
+    state.notify_history_change(app);
     for id in ids {
         let _ = std::fs::remove_file(audio_file(&state.history_path, &id));
     }
