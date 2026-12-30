@@ -146,8 +146,12 @@ pub fn dictation_cancel(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn dictation_history(app: AppHandle) -> Vec<crate::pipeline::history::HistoryEntry> {
-    crate::dictation::history(&app)
+pub async fn dictation_history(
+    app: AppHandle,
+) -> Result<Vec<crate::pipeline::history::HistoryEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::dictation::history(&app))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]

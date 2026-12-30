@@ -17,6 +17,7 @@ use sherpa_onnx::{
 };
 
 use super::asr_text;
+use super::audio;
 use super::catalog::{self, Mirror};
 use super::extract;
 use super::hotkey::OsKind;
@@ -218,12 +219,17 @@ impl Engines {
         Ok(())
     }
 
-    pub fn transcribe(&self, id: &str, samples: &[f32], wav: &[u8], report: &dyn Fn(&str)) -> Result<String, String> {
+    pub fn transcribe(
+        &self,
+        id: &str,
+        samples: &[f32],
+        report: &dyn Fn(&str),
+    ) -> Result<String, String> {
         let text = match catalog::local_asr_backend(id) {
             Some(catalog::LocalAsrBackend::QwenSherpa | catalog::LocalAsrBackend::SenseVoice) => {
                 self.transcribe_sherpa(id, samples, report)?
             }
-            Some(catalog::LocalAsrBackend::QwenLlama) => self.transcribe_llama(wav, report)?,
+            Some(catalog::LocalAsrBackend::QwenLlama) => self.transcribe_llama(samples, report)?,
             None => return Err(format!("\"{id}\" is not a local speech model.")),
         };
         let text = asr_text::split_asr_text(&text);
@@ -284,7 +290,7 @@ impl Engines {
         Ok(stream.get_result().map(|result| result.text).unwrap_or_default())
     }
 
-    fn transcribe_llama(&self, wav: &[u8], report: &dyn Fn(&str)) -> Result<String, String> {
+    fn transcribe_llama(&self, samples: &[f32], report: &dyn Fn(&str)) -> Result<String, String> {
         report("Loading the local speech model…");
         let mut slot = self.asr.lock().expect("asr engine");
         let ready = matches!(&*slot, Some(LoadedAsr::Llama { id, .. }) if id == ASR_17);
@@ -304,7 +310,7 @@ impl Engines {
         let port = sidecar.port;
         drop(slot);
         report("Recognizing on this computer…");
-        transcribe_http(port, wav)
+        transcribe_http(port, audio::encode_wav_16k(samples))
     }
 }
 
@@ -544,8 +550,8 @@ fn wait_healthy(sidecar: &mut Sidecar, log_path: &Path) -> Result<(), String> {
     }
 }
 
-fn transcribe_http(port: u16, wav: &[u8]) -> Result<String, String> {
-    let part = reqwest::blocking::multipart::Part::bytes(wav.to_vec())
+fn transcribe_http(port: u16, wav: Vec<u8>) -> Result<String, String> {
+    let part = reqwest::blocking::multipart::Part::bytes(wav)
         .file_name("utterance.wav")
         .mime_str("audio/wav")
         .map_err(|err| err.to_string())?;

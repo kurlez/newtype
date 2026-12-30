@@ -81,7 +81,7 @@ pub struct Dictation {
     focus_target: Mutex<Option<focus::FocusTarget>>,
     /// Groq Retry-After, in unix millis. Zero means try Groq on the next request.
     groq_cooldown_until_ms: Arc<AtomicU64>,
-    last_wav: Mutex<Vec<u8>>,
+    last_wav: Mutex<Arc<Vec<u8>>>,
     compare_tx: Mutex<Option<Sender<CompareMic>>>,
     last_compare: Mutex<String>,
 }
@@ -174,6 +174,7 @@ pub struct Snapshot {
     pub route_notice: String,
     pub connectivity: String,
     pub phase: String,
+    pub latest_history_id: Option<String>,
     pub version: String,
     pub dev_key_store: bool,
     pub local: LibraryView,
@@ -259,7 +260,7 @@ impl Dictation {
             generation: Arc::new(AtomicU64::new(1)),
             focus_target: Mutex::new(None),
             groq_cooldown_until_ms: Arc::new(AtomicU64::new(0)),
-            last_wav: Mutex::new(Vec::new()),
+            last_wav: Mutex::default(),
             compare_tx: Mutex::new(None),
             last_compare: Mutex::new(String::new()),
         })
@@ -380,11 +381,21 @@ impl Dictation {
             route_notice: notice,
             connectivity,
             phase: self.phase.lock().expect("phase").clone(),
+            latest_history_id: self.latest_history_id(),
             version: version_of(app),
             dev_key_store: cfg!(not(any(target_os = "macos", target_os = "windows"))),
             local: self.library_view(),
             language: crate::locale::resolved_tag().into(),
         }
+    }
+
+    fn latest_history_id(&self) -> Option<String> {
+        let history = self.history.lock().expect("history");
+        history.first().map(|entry| entry.id.clone())
+    }
+
+    fn notify_history_change(&self, app: &AppHandle) {
+        let _ = app.emit("dictation://latest-history-id", self.latest_history_id());
     }
 
     pub fn route_label(&self) -> String {
@@ -1521,12 +1532,11 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
     let groq_cooldown = Arc::clone(&state.groq_cooldown_until_ms);
     drop(state);
 
-    let wav = audio::encode_wav_16k(&clip);
-    *app.state::<Dictation>().last_wav.lock().expect("last wav") = wav.clone();
-    let local_clip = AudioClip {
-        samples: clip.samples.clone(),
-        sample_rate: clip.sample_rate,
-    };
+    // Keep the full WAV for cloud, history and comparison. Local fallback
+    // consumes the same resampled audio without a lossy WAV round trip.
+    let pcm = clip.into_pcm_16k();
+    let wav = Arc::new(audio::encode_wav_16k(&pcm));
+    *app.state::<Dictation>().last_wav.lock().expect("last wav") = Arc::clone(&wav);
     let engine_name = Arc::new(Mutex::new("local".to_string()));
     let shown = Arc::new(Mutex::new(locked.decision.label.text().to_string()));
     let app_event = app.clone();
@@ -1554,21 +1564,18 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
     let engines_audio = Arc::clone(&engines);
     let asr_for_audio = asr_id.clone();
     let llm_for_audio = llm_id.clone();
-    let hotwords = effective.hotwords.clone();
+    let hotwords = effective.hotwords.as_slice();
     let llm_ready = ready.llm;
-    let job_audio = locked.job.clone();
+    let job = &locked.job;
     let local_audio = move |_wav: &[u8]| match local_run::run(
         &engines_audio,
         hardware.os,
-        AudioClip {
-            samples: local_clip.samples.clone(),
-            sample_rate: local_clip.sample_rate,
-        },
+        pcm,
         &asr_for_audio,
         &llm_for_audio,
         llm_ready,
-        &job_audio,
-        &hotwords,
+        job,
+        hotwords,
         &front::front_app_name(),
         &report,
     ) {
@@ -1587,8 +1594,6 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
     };
     let engines_rewrite = engines;
     let llm_for_rewrite = llm_id;
-    let hotwords_rewrite = effective.hotwords.clone();
-    let job_rewrite = locked.job.clone();
     let report_rewrite = {
         let report_app = app.clone();
         let report_route = Arc::clone(&shown);
@@ -1602,8 +1607,8 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
             &engines_rewrite,
             &llm_for_rewrite,
             transcript,
-            &job_rewrite,
-            &hotwords_rewrite,
+            job,
+            hotwords,
             &front::front_app_name(),
             &report_rewrite,
         )
@@ -1617,8 +1622,6 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
     let llm_model = effective.llm_model.clone();
     let thinking = effective.thinking;
     let llm_implemented = effective.llm_implemented;
-    let hotwords_cloud = effective.hotwords.clone();
-    let native = native_terms_for(&hotwords_cloud, &asr_provider, &asr_model);
     let volc_app_id = settings
         .providers
         .get("volcengine")
@@ -1640,10 +1643,9 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
         let asr_served = Arc::clone(&asr_served);
         let dev_secrets = dev_secrets.clone();
         let cooldown = Arc::clone(&groq_cooldown);
-        let hotwords_for_asr = hotwords_cloud.clone();
-        let native_terms = native.terms.clone();
         let openai_base = openai_base.clone();
         move |audio: &[u8]| {
+            let native_terms = native_terms_for(hotwords, &asr_provider, &asr_model).terms;
             if asr_provider != "groq" {
                 if asr_wire == AsrWire::Volcengine {
                     let speech_key = secrets::get_key("volcengine-speech", &dev_secrets)
@@ -1701,13 +1703,9 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
                     prompt: if dashscope {
                         String::new()
                     } else {
-                        cloud_speech_prompt(&hotwords_for_asr, &asr_provider)
+                        cloud_speech_prompt(hotwords, &asr_provider)
                     },
-                    hotwords: if dashscope {
-                        native_terms.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    hotwords: if dashscope { native_terms } else { Vec::new() },
                 })
                 .recognize(audio)
                 {
@@ -1752,12 +1750,7 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
                 let prompt = if dashscope {
                     String::new()
                 } else {
-                    cloud_speech_prompt(&hotwords_for_asr, &asr_provider)
-                };
-                let terms = if dashscope {
-                    native_terms.clone()
-                } else {
-                    Vec::new()
+                    cloud_speech_prompt(hotwords, &asr_provider)
                 };
                 cloud::transcribe_detailed(
                     &asr_base,
@@ -1765,7 +1758,7 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
                     &asr_model,
                     asr_wire,
                     &prompt,
-                    &terms,
+                    if dashscope { &native_terms } else { &[] },
                     audio,
                 )
                 .map_err(|err| {
@@ -1785,7 +1778,7 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
                 let model = cloud::preset("openai")
                     .map(|preset| preset.default_asr)
                     .unwrap_or("gpt-transcribe");
-                let prompt = cloud_speech_prompt(&hotwords_for_asr, "openai");
+                let prompt = cloud_speech_prompt(hotwords, "openai");
                 cloud::transcribe_detailed(
                     &openai_base,
                     &key,
@@ -1823,7 +1816,6 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
         }
     };
     let dev_secrets_llm = app.state::<Dictation>().dev_secrets.clone();
-    let job_cloud = locked.job.clone();
     let llm_served = Arc::new(Mutex::new(llm_provider.clone()));
     let cloud_rewrite = {
         let llm_served = Arc::clone(&llm_served);
@@ -1841,9 +1833,9 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
                 };
                 match rewrite::attempt_job(
                     Audience::Cloud,
-                    &job_cloud,
+                    job,
                     transcript,
-                    &hotwords_cloud,
+                    hotwords,
                     &front::front_app_name(),
                     &llm,
                 ) {
@@ -1867,13 +1859,12 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
                     .flatten()
                     .filter(|value| !value.is_empty());
                 if !llm_implemented || key.is_none() {
-                    if job_cloud.needs_capable_local() {
+                    if job.needs_capable_local() {
                         return Err(ProviderError::plain(
                             "No rewrite model is configured for this mode.",
                         ));
                     }
-                    let ruled =
-                        crate::pipeline::polish::fallback_ruled(transcript, &hotwords_cloud);
+                    let ruled = crate::pipeline::polish::fallback_ruled(transcript, hotwords);
                     return Ok(FinishedText {
                         raw: transcript.to_string(),
                         ruled: ruled.clone(),
@@ -1922,7 +1913,6 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
             }
         }
     };
-    let words_for_rules = effective.hotwords.clone();
     let outcome = session::dispatch(
         locked.preference,
         locked.decision,
@@ -1934,7 +1924,7 @@ fn transcribe_and_polish(app: &AppHandle, clip: AudioClip) -> Result<Done, Proce
         cloud_rewrite,
         local_audio,
         local_rewrite,
-        |text| crate::pipeline::polish::fallback_ruled(text, &words_for_rules),
+        |text| crate::pipeline::polish::fallback_ruled(text, hotwords),
     );
     let route_now = shown.lock().expect("route").clone();
     match outcome {
@@ -2209,6 +2199,7 @@ fn remember(
     let removed = history::prune(&mut history, effective.history_retention, now_ms());
     let saved = history::save(&state.history_path, &history);
     drop(history);
+    state.notify_history_change(app);
     for id in removed {
         let _ = std::fs::remove_file(audio_file(&state.history_path, &id));
     }
@@ -3511,8 +3502,8 @@ pub fn compare_finish(app: &AppHandle) -> Result<CompareReport, String> {
     if clip.samples.is_empty() {
         return Err("The microphone recorded nothing.".into());
     }
-    let wav = audio::encode_wav_16k(&clip);
-    *app.state::<Dictation>().last_wav.lock().expect("last wav") = wav.clone();
+    let wav = Arc::new(audio::encode_wav_16k(&clip.into_pcm_16k()));
+    *app.state::<Dictation>().last_wav.lock().expect("last wav") = Arc::clone(&wav);
     run_compare(app, &wav)
 }
 
@@ -3520,7 +3511,7 @@ pub fn compare_last(app: &AppHandle) -> Result<CompareReport, String> {
     let state = app.state::<Dictation>();
     let mut wav = state.last_wav.lock().expect("last wav").clone();
     if wav.is_empty() {
-        wav = newest_history_wav(&state).unwrap_or_default();
+        wav = Arc::new(newest_history_wav(&state).unwrap_or_default());
     }
     drop(state);
     if wav.is_empty() {
@@ -3962,8 +3953,11 @@ pub fn history(app: &AppHandle) -> Vec<HistoryEntry> {
     let state = app.state::<Dictation>();
     let words = state.settings.lock().expect("settings").hotwords.clone();
     let mut entries = state.history.lock().expect("history").clone();
-    for entry in &mut entries {
-        let hit = crate::pipeline::hotwords::analyze(&entry.raw, &words);
+    let hits = crate::pipeline::hotwords::analyze_history(
+        entries.iter().map(|entry| entry.raw.as_str()),
+        &words,
+    );
+    for (entry, hit) in entries.iter_mut().zip(hits) {
         entry.dictionary_applied = hit.applied;
         entry.dictionary_possible = hit.possible;
     }
@@ -3977,6 +3971,7 @@ pub fn delete_history(app: &AppHandle, id: &str) -> Result<(), String> {
     history.retain(|entry| entry.id != id);
     let saved = history::save(&state.history_path, &history);
     drop(history);
+    state.notify_history_change(app);
     let _ = std::fs::remove_file(audio);
     saved
 }
@@ -3986,10 +3981,11 @@ pub fn clear_history(app: &AppHandle) -> Result<(), String> {
     let ids: Vec<String> = {
         let mut history = state.history.lock().expect("history");
         let ids = history.iter().map(|entry| entry.id.clone()).collect();
+        history::save(&state.history_path, &[])?;
         history.clear();
-        history::save(&state.history_path, &history)?;
         ids
     };
+    state.notify_history_change(app);
     for id in ids {
         let _ = std::fs::remove_file(audio_file(&state.history_path, &id));
     }
@@ -4062,6 +4058,7 @@ pub fn rerun_history(app: &AppHandle, id: &str) -> Result<String, String> {
     let bytes = std::fs::read(audio_file(&state.history_path, id))
         .map_err(|_| "The saved recording is missing.".to_string())?;
     let clip = audio::decode_wav(&bytes)?;
+    drop(bytes);
     let settings = state.settings.lock().expect("settings").clone();
     let effective = dictate_config::effective(&settings, hotkey::host_os())?;
     let ready = readiness_of(&state);

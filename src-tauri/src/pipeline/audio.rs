@@ -161,6 +161,7 @@ fn mic_thread(rx: std::sync::mpsc::Receiver<MicCmd>) {
                 opened.shared.dead.store(false, Ordering::SeqCst);
                 opened.shared.capped.store(false, Ordering::SeqCst);
                 opened.shared.heard.store(false, Ordering::SeqCst);
+                opened.shared.level.store(0, Ordering::Relaxed);
                 opened.shared.capturing.store(true, Ordering::SeqCst);
                 LIVE.store(true, Ordering::SeqCst);
                 idle_since = None;
@@ -280,7 +281,7 @@ fn build_stream(
             let errors = Arc::clone(&shared);
             device.build_input_stream(
                 &config,
-                move |data: &[f32], _| push_frames(data, channels, &shared),
+                move |data: &[f32], _| push_frames(data, channels, &shared, std::convert::identity),
                 move |_error| mark_stream_dead(&errors),
                 None,
             )
@@ -290,13 +291,7 @@ fn build_stream(
             let errors = Arc::clone(&shared);
             device.build_input_stream(
                 &config,
-                move |data: &[i16], _| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|sample| *sample as f32 / i16::MAX as f32)
-                        .collect();
-                    push_frames(&converted, channels, &shared);
-                },
+                move |data: &[i16], _| push_frames(data, channels, &shared, signed_sample),
                 move |_error| mark_stream_dead(&errors),
                 None,
             )
@@ -306,13 +301,7 @@ fn build_stream(
             let errors = Arc::clone(&shared);
             device.build_input_stream(
                 &config,
-                move |data: &[u16], _| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|sample| (*sample as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                        .collect();
-                    push_frames(&converted, channels, &shared);
-                },
+                move |data: &[u16], _| push_frames(data, channels, &shared, unsigned_sample),
                 move |_error| mark_stream_dead(&errors),
                 None,
             )
@@ -390,53 +379,71 @@ pub fn play_start_tone() {
     }
 }
 
-fn push_frames(data: &[f32], channels: usize, shared: &SharedAudio) {
-    let channels = channels.max(1);
+fn signed_sample(sample: i16) -> f32 {
+    sample as f32 / i16::MAX as f32
+}
+
+fn unsigned_sample(sample: u16) -> f32 {
+    (sample as f32 / u16::MAX as f32) * 2.0 - 1.0
+}
+
+fn push_frames<T: Copy>(
+    data: &[T],
+    channels: usize,
+    shared: &SharedAudio,
+    convert: impl Fn(T) -> f32,
+) {
+    // A warm microphone keeps calling us for up to 30 seconds after stop.
+    if !shared.capturing.load(Ordering::Relaxed) {
+        return;
+    }
     let mut guard = match shared.samples.lock() {
         Ok(guard) => guard,
         Err(_) => return,
     };
-    let cap = shared.sample_rate.saturating_mul(MAX_SECONDS) as usize;
-    if guard.len() >= cap {
-        shared.capped.store(true, Ordering::Relaxed);
+    // Stop may have taken the samples while this callback waited for the lock.
+    if !shared.capturing.load(Ordering::Relaxed) {
         return;
     }
-    let capturing = shared.capturing.load(Ordering::Relaxed);
+    let channels = channels.max(1);
+    let frames = data.chunks(channels);
+    let cap = shared.sample_rate.saturating_mul(MAX_SECONDS) as usize;
+    let available = cap.saturating_sub(guard.len());
+    if available == 0 || frames.len() > available {
+        shared.capped.store(true, Ordering::Relaxed);
+    }
+    let count = frames.len().min(available);
+    if count == 0 {
+        return;
+    }
+    guard.reserve(count);
     let mut sum_sq = 0.0f32;
-    let mut count = 0usize;
-    for frame in data.chunks(channels) {
-        if guard.len() >= cap {
-            shared.capped.store(true, Ordering::Relaxed);
-            break;
-        }
-        let sample = frame.iter().sum::<f32>() / channels as f32;
+    for frame in frames.take(count) {
+        let sample = frame.iter().copied().map(&convert).sum::<f32>() / channels as f32;
         sum_sq += sample * sample;
-        count += 1;
-        if capturing {
-            guard.push(sample);
-            shared.heard.store(true, Ordering::Relaxed);
-        }
+        guard.push(sample);
     }
-    if count > 0 {
-        let rms = (sum_sq / count as f32).sqrt().clamp(0.0, 1.0);
-        shared.level.store((rms * 1000.0) as u32, Ordering::Relaxed);
-    }
+    let rms = (sum_sq / count as f32).sqrt().clamp(0.0, 1.0);
+    shared.level.store((rms * 1000.0) as u32, Ordering::Relaxed);
+    shared.heard.store(true, Ordering::Relaxed);
 }
 
 pub fn is_silent(samples: &[f32]) -> bool {
-    samples
-        .iter()
-        .map(|sample| sample.abs())
-        .fold(0.0f32, f32::max)
-        < 0.012
+    !samples.iter().any(|sample| sample.abs() >= 0.012)
 }
 
-pub fn pcm_16k(clip: &AudioClip) -> Vec<f32> {
-    resample_16k(&clip.samples, clip.sample_rate)
+impl AudioClip {
+    /// Consume the native-rate recording so we can free it before recognition.
+    pub fn into_pcm_16k(self) -> Vec<f32> {
+        if self.sample_rate == TARGET_RATE {
+            return self.samples;
+        }
+        resample_16k(&self.samples, self.sample_rate)
+    }
 }
 
-pub fn encode_wav_16k(clip: &AudioClip) -> Vec<u8> {
-    let mono = pcm_16k(clip);
+/// Encode mono samples already at 16 kHz, before or after silence trimming.
+pub fn encode_wav_16k(mono: &[f32]) -> Vec<u8> {
     let mut body = Vec::with_capacity(44 + mono.len() * 2);
     let data_len = (mono.len() * 2) as u32;
     body.extend_from_slice(b"RIFF");
@@ -498,20 +505,26 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
 }
 
 fn resample_16k(samples: &[f32], rate: u32) -> Vec<f32> {
-    if samples.is_empty() || rate == 0 {
+    if samples.len() < 2 || rate == 0 {
         return Vec::new();
     }
-    if rate == TARGET_RATE {
-        return samples.to_vec();
+    // For integer ratios (e.g. 48 kHz), take exact source samples. Match
+    // the interpolator's end condition: a right-hand sample must still exist.
+    if rate % TARGET_RATE == 0 {
+        return samples[..samples.len() - 1]
+            .iter()
+            .step_by((rate / TARGET_RATE) as usize)
+            .copied()
+            .collect();
     }
     let step = rate as f64 / TARGET_RATE as f64;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(((samples.len() - 1) as f64 / step).ceil() as usize);
     let mut position = 0.0f64;
     while position + 1.0 < samples.len() as f64 {
-        let index = position.floor() as usize;
+        let index = position as usize;
         let fraction = (position - index as f64) as f32;
         let left = samples[index];
-        let right = samples.get(index + 1).copied().unwrap_or(left);
+        let right = samples[index + 1];
         out.push(left + (right - left) * fraction);
         position += step;
     }
@@ -522,21 +535,62 @@ fn resample_16k(samples: &[f32], rate: u32) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_idle_device_does_not_keep_samples_until_capture_starts() {
-        let shared = Arc::new(SharedAudio {
+    fn input() -> SharedAudio {
+        SharedAudio {
             samples: Mutex::new(Vec::new()),
-            sample_rate: 16_000,
+            sample_rate: 1,
             level: AtomicU32::new(0),
             capped: AtomicBool::new(false),
-            capturing: AtomicBool::new(false),
+            capturing: AtomicBool::new(true),
             heard: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn integer_frames_are_mixed_and_metered_in_one_pass() {
+        let shared = input();
+        push_frames(&[i16::MAX, 0, 0, -i16::MAX], 2, &shared, signed_sample);
+        assert_eq!(shared.level.load(Ordering::Relaxed), 500);
+        push_frames(
+            &[0, u16::MAX, u16::MAX, u16::MAX],
+            2,
+            &shared,
+            unsigned_sample,
+        );
+        assert_eq!(shared.level.load(Ordering::Relaxed), 707);
+        assert_eq!(*shared.samples.lock().unwrap(), [0.5, -0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn only_captured_frames_are_converted() {
+        let shared = input();
+        shared.capturing.store(false, Ordering::Relaxed);
+        push_frames(&[1], 1, &shared, |_| panic!("idle"));
+        shared.capturing.store(true, Ordering::Relaxed);
+        push_frames(&[], 1, &shared, signed_sample);
+        assert!(!shared.heard.load(Ordering::Relaxed));
+
+        let cap = MAX_SECONDS as usize;
+        shared.samples.lock().unwrap().resize(cap - 1, 0.0);
+        push_frames(&[1, 2], 1, &shared, |sample| {
+            assert_eq!(sample, 1);
+            0.25
         });
-        push_frames(&[0.4, 0.4], 1, &shared);
+        assert!(shared.heard.load(Ordering::Relaxed));
+        assert!(shared.capped.load(Ordering::Relaxed));
+        assert_eq!(shared.level.load(Ordering::Relaxed), 250);
+        assert_eq!(shared.samples.lock().unwrap().len(), cap);
+    }
+
+    #[test]
+    fn an_idle_device_does_not_keep_samples_until_capture_starts() {
+        let shared = input();
+        shared.capturing.store(false, Ordering::Relaxed);
+        push_frames(&[0.4, 0.4], 1, &shared, std::convert::identity);
         assert!(shared.samples.lock().expect("audio").is_empty());
         shared.capturing.store(true, Ordering::Relaxed);
-        push_frames(&[0.4, 0.2], 1, &shared);
+        push_frames(&[0.4, 0.2], 1, &shared, std::convert::identity);
         assert_eq!(shared.samples.lock().expect("audio").len(), 2);
         assert!(shared.heard.load(Ordering::Relaxed));
         assert!(!start_tone_samples(16_000, 90).is_empty());
@@ -544,13 +598,19 @@ mod tests {
 
     #[test]
     fn silence_and_wav_header() {
+        assert!(is_silent(&[]));
+        assert!(is_silent(&[f32::NAN, 0.011]));
+        assert!(!is_silent(&[0.0, -0.012]));
         assert!(is_silent(&[0.0, 0.001, -0.002]));
         assert!(!is_silent(&[0.0, 0.2]));
         let clip = AudioClip {
             samples: vec![0.0, 0.5, -0.5, 0.25],
             sample_rate: 16_000,
         };
-        let wav = encode_wav_16k(&clip);
+        let original = clip.samples.as_ptr();
+        let samples = clip.into_pcm_16k();
+        assert_eq!(samples.as_ptr(), original);
+        let wav = encode_wav_16k(&samples);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
@@ -567,9 +627,20 @@ mod tests {
             samples: vec![0.1; 48_000],
             sample_rate: 48_000,
         };
-        let wav = encode_wav_16k(&clip);
-        let data_bytes = wav.len() - 44;
-        assert!(data_bytes < 48_000 * 2);
-        assert!(data_bytes > 15_000 * 2);
+        let wav = encode_wav_16k(&clip.into_pcm_16k());
+        assert_eq!(wav.len(), 44 + 16_000 * 2);
+    }
+
+    #[test]
+    fn resampling_preserves_interpolation_and_tail_boundaries() {
+        let samples = [0.0, 0.5, 1.0, -0.5, -1.0, 0.25, 0.0];
+        assert!(resample_16k(&samples, 0).is_empty());
+        assert!(resample_16k(&[], 48_000).is_empty());
+        assert!(resample_16k(&samples[..1], 48_000).is_empty());
+        assert_eq!(resample_16k(&samples, 48_000), [0.0, -0.5]);
+        assert_eq!(resample_16k(&samples[..5], 48_000), [0.0, -0.5]);
+        assert_eq!(resample_16k(&samples, 32_000), [0.0, 1.0, -1.0]);
+        assert_eq!(resample_16k(&samples, 24_000), [0.0, 0.75, -0.5, -0.375]);
+        assert_eq!(resample_16k(&samples[..3], 8_000), [0.0, 0.25, 0.5, 0.75]);
     }
 }

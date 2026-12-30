@@ -1,6 +1,8 @@
 //! Hot-word replacement before the LLM. Aliases and regex run on the transcript.
 //! Canonical spellings with no alias are prompt-only.
 
+use std::borrow::Cow;
+
 use pinyin::ToPinyin;
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +77,38 @@ pub fn validate(words: &[Hotword]) -> Result<(), HotwordError> {
 
 /// Longest aliases first, then each user regex once. Replacements are literal.
 pub fn apply(text: &str, words: &[Hotword]) -> String {
-    let mut aliases: Vec<(&str, &str)> = Vec::new();
+    let mut current = Cow::Borrowed(text);
+    for rule in replacements(words) {
+        rule.apply_to(&mut current);
+    }
+    current.into_owned()
+}
+
+struct Replacement<'a> {
+    pattern: regex::Regex,
+    canonical: &'a str,
+    keep_boundaries: bool,
+}
+
+impl Replacement<'_> {
+    fn apply_to(&self, text: &mut Cow<'_, str>) {
+        let changed = if self.keep_boundaries {
+            self.pattern.replace_all(text, |caps: &regex::Captures| {
+                format!("{}{}{}", &caps[1], self.canonical, &caps[3])
+            })
+        } else {
+            self.pattern
+                .replace_all(text, regex::NoExpand(self.canonical))
+        };
+        if let Cow::Owned(value) = changed {
+            *text = Cow::Owned(value);
+        }
+    }
+}
+
+// Compile on demand so dictation never holds the whole dictionary of regexes.
+fn replacements(words: &[Hotword]) -> impl Iterator<Item = Replacement<'_>> {
+    let mut aliases = Vec::new();
     for word in words {
         let canonical = word.canonical.trim();
         if canonical.is_empty() {
@@ -84,43 +117,32 @@ pub fn apply(text: &str, words: &[Hotword]) -> String {
         for alias in &word.aliases {
             let alias = alias.trim();
             if !alias.is_empty() {
-                aliases.push((alias, canonical));
+                aliases.push((alias.chars().count(), alias, canonical));
             }
         }
     }
-    aliases.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    aliases.sort_by_key(|(len, _, _)| std::cmp::Reverse(*len));
 
-    let mut current = text.to_string();
-    for (alias, canonical) in aliases {
-        let Ok(re) = regex::Regex::new(&alias_pattern(alias)) else {
-            continue;
-        };
-        if alias.chars().all(|ch| ch.is_ascii()) {
-            current = re
-                .replace_all(&current, |caps: &regex::Captures| {
-                    format!("{}{canonical}{}", &caps[1], &caps[3])
-                })
-                .into_owned();
-        } else {
-            current = re
-                .replace_all(&current, regex::NoExpand(canonical))
-                .into_owned();
-        }
-    }
-    for word in words {
+    let aliases = aliases.into_iter().filter_map(|(_, alias, canonical)| {
+        Some(Replacement {
+            pattern: regex::Regex::new(&alias_pattern(alias)).ok()?,
+            canonical,
+            keep_boundaries: alias.is_ascii(),
+        })
+    });
+    let patterns = words.iter().filter_map(|word| {
         let pattern = word.pattern.trim();
         let canonical = word.canonical.trim();
         if pattern.is_empty() || canonical.is_empty() {
-            continue;
+            return None;
         }
-        let Ok(re) = regex::Regex::new(pattern) else {
-            continue;
-        };
-        current = re
-            .replace_all(&current, regex::NoExpand(canonical))
-            .into_owned();
-    }
-    current
+        Some(Replacement {
+            pattern: regex::Regex::new(pattern).ok()?,
+            canonical,
+            keep_boundaries: false,
+        })
+    });
+    aliases.chain(patterns)
 }
 
 /// Character budget for the speech-model prompt. Groq rejects anything over
@@ -246,116 +268,157 @@ pub fn export_json(words: &[Hotword]) -> Result<String, String> {
     .map_err(|err| err.to_string())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DictionaryHit {
     pub applied: Vec<String>,
     pub possible: Vec<String>,
 }
 
-/// Which dictionary terms the raw transcript actually replaced, and which ones
-/// it only came close to (edit distance or pinyin).
-pub fn analyze(raw: &str, words: &[Hotword]) -> DictionaryHit {
-    let mut applied = Vec::new();
-    let mut possible = Vec::new();
+/// Analyze each raw transcript against each word independently. Compile a word's
+/// rules once for the whole batch, then release them before the next word.
+pub fn analyze_history<'a>(
+    rows: impl IntoIterator<Item = &'a str>,
+    words: &[Hotword],
+) -> Vec<DictionaryHit> {
+    if words.is_empty() {
+        return rows.into_iter().map(|_| DictionaryHit::default()).collect();
+    }
+    let rows: Vec<_> = rows.into_iter().map(Transcript::new).collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = vec![DictionaryHit::default(); rows.len()];
     for word in words {
         let canonical = word.canonical.trim();
         if canonical.is_empty() {
             continue;
         }
-        if word_applied(raw, word) {
-            if !applied.iter().any(|item: &String| item == canonical) {
-                applied.push(canonical.to_string());
+        let rules: Vec<_> = replacements(std::slice::from_ref(word)).collect();
+        let targets: Vec<_> = std::iter::once(canonical)
+            .chain(word.aliases.iter().map(|alias| alias.trim()))
+            .map(Spelling::new)
+            .collect();
+        for (row, hit) in rows.iter().zip(&mut hits) {
+            let mut current = Cow::Borrowed(row.raw);
+            for rule in &rules {
+                rule.apply_to(&mut current);
             }
-            continue;
-        }
-        if possible.len() < 6 && near_miss(raw, word) && !possible.iter().any(|item: &String| item == canonical) {
-            possible.push(canonical.to_string());
+            if current != row.raw {
+                if !hit.applied.iter().any(|item| item == canonical) {
+                    hit.applied.push(canonical.to_string());
+                }
+            } else if hit.possible.len() < 6
+                && !hit.possible.iter().any(|item| item == canonical)
+                && !row.lower.contains(&targets[0].lower)
+                && targets
+                    .iter()
+                    .any(|target| target.len >= 2 && row.phonetic_close(target))
+            {
+                hit.possible.push(canonical.to_string());
+            }
         }
     }
-    DictionaryHit { applied, possible }
+    hits
 }
 
-fn word_applied(raw: &str, word: &Hotword) -> bool {
-    let only = [word.clone()];
-    apply(raw, &only) != raw
+struct Spelling<'a> {
+    text: &'a str,
+    lower: String,
+    pinyin: String,
+    len: usize,
 }
 
-fn near_miss(raw: &str, word: &Hotword) -> bool {
-    let canonical = word.canonical.trim();
-    if contains_exact_ci(raw, canonical) {
-        return false;
-    }
-    let mut targets = vec![canonical.to_string()];
-    targets.extend(word.aliases.iter().map(|alias| alias.trim().to_string()));
-    for target in targets {
-        if target.chars().count() < 2 {
-            continue;
+impl<'a> Spelling<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut pinyin = String::with_capacity(text.len());
+        for ch in text.chars() {
+            append_pinyin(&mut pinyin, ch);
         }
-        if phonetic_close(raw, &target) {
+        Self {
+            text,
+            lower: text.to_lowercase(),
+            pinyin,
+            len: text.chars().count(),
+        }
+    }
+}
+
+struct Transcript<'a> {
+    raw: &'a str,
+    lower: String,
+    pinyin: String,
+    // Byte offsets into both strings at each character boundary, including the end.
+    offsets: Vec<(usize, usize)>,
+    tokens: Vec<Spelling<'a>>,
+}
+
+impl<'a> Transcript<'a> {
+    fn new(raw: &'a str) -> Self {
+        let mut pinyin = String::with_capacity(raw.len());
+        let mut offsets = Vec::with_capacity(raw.chars().count() + 1);
+        for (index, ch) in raw.char_indices() {
+            offsets.push((index, pinyin.len()));
+            append_pinyin(&mut pinyin, ch);
+        }
+        offsets.push((raw.len(), pinyin.len()));
+        Self {
+            raw,
+            lower: raw.to_lowercase(),
+            pinyin,
+            offsets,
+            tokens: tokens(raw),
+        }
+    }
+
+    fn phonetic_close(&self, target: &Spelling<'_>) -> bool {
+        let py_len = target.pinyin.chars().count();
+        if py_len >= 3 && self.pinyin == target.pinyin && !self.lower.contains(&target.lower) {
             return true;
         }
-    }
-    false
-}
-
-fn contains_exact_ci(haystack: &str, needle: &str) -> bool {
-    haystack.to_lowercase().contains(&needle.to_lowercase())
-}
-
-fn phonetic_close(raw: &str, target: &str) -> bool {
-    let raw_py = pinyin_key(raw);
-    let target_py = pinyin_key(target);
-    if target_py.chars().count() >= 3 && raw_py == target_py && !contains_exact_ci(raw, target) {
-        return true;
-    }
-    if target_py.chars().count() >= 4 && !raw_py.is_empty() {
-        let distance = edit_distance(&raw_py, &target_py);
-        if distance > 0 && distance <= allowed(target_py.chars().count()) {
+        if py_len >= 4 && close_edit(&self.pinyin, &target.pinyin, allowed(py_len)) {
             return true;
         }
-    }
-    let target_len = target.chars().count();
-    if target_len >= 2 {
-        for window in char_windows(raw, target_len) {
-            if window.eq_ignore_ascii_case(target) {
+        let ascii = target.text.is_ascii();
+        for offsets in self.offsets.windows(target.len + 1) {
+            let (start, py_start) = offsets[0];
+            let (end, py_end) = offsets[target.len];
+            let window = &self.raw[start..end];
+            if window.eq_ignore_ascii_case(target.text) {
                 continue;
             }
-            let window_py = pinyin_key(&window);
-            if !target_py.is_empty() && window_py == target_py && window_py.chars().count() >= 3 {
+            if py_len >= 3 && self.pinyin[py_start..py_end] == target.pinyin {
                 return true;
             }
-            if !target.chars().all(|ch| ch.is_ascii()) {
-                let distance = edit_distance(&window, target);
-                if distance > 0 && distance <= 1 {
-                    return true;
-                }
+            // Equal-length windows can be one edit apart only by substitution.
+            if !ascii
+                && window
+                    .chars()
+                    .zip(target.text.chars())
+                    .filter(|(a, b)| a != b)
+                    .take(2)
+                    .count()
+                    == 1
+            {
+                return true;
             }
         }
+        if ascii && target.len < 4 {
+            return false;
+        }
+        for token in &self.tokens {
+            if token.text.eq_ignore_ascii_case(target.text) {
+                continue;
+            }
+            let limit = allowed(target.len.max(token.len));
+            if close_edit(&token.lower, &target.lower, limit) {
+                return true;
+            }
+            if py_len >= 3 && token.pinyin == target.pinyin && token.pinyin != target.lower {
+                return true;
+            }
+        }
+        false
     }
-    for token in tokens(raw) {
-        if token.eq_ignore_ascii_case(target) {
-            continue;
-        }
-        let token_len = token.chars().count();
-        let target_len = target.chars().count();
-        let ascii = target.chars().all(|ch| ch.is_ascii());
-        if ascii && target_len < 4 {
-            continue;
-        }
-        if !ascii && target_len < 2 {
-            continue;
-        }
-        let distance = edit_distance(&token.to_lowercase(), &target.to_lowercase());
-        let limit = allowed(target_len.max(token_len));
-        if distance > 0 && distance <= limit {
-            return true;
-        }
-        let token_py = pinyin_key(&token);
-        if token_py.chars().count() >= 3 && token_py == target_py && token_py != target.to_lowercase() {
-            return true;
-        }
-    }
-    false
 }
 
 fn allowed(len: usize) -> usize {
@@ -368,38 +431,24 @@ fn allowed(len: usize) -> usize {
     }
 }
 
-fn char_windows(raw: &str, len: usize) -> Vec<String> {
-    let chars: Vec<char> = raw.chars().collect();
-    if len == 0 || chars.len() < len {
-        return Vec::new();
-    }
-    (0..=chars.len() - len)
-        .map(|index| chars[index..index + len].iter().collect())
-        .collect()
-}
-
-fn tokens(raw: &str) -> Vec<String> {
+fn tokens(raw: &str) -> Vec<Spelling<'_>> {
     let mut tokens = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
     let mut cjk = false;
-    for ch in raw.chars() {
+    for (index, ch) in raw.char_indices() {
         let this_cjk = is_cjk(ch);
         let keep = ch.is_ascii_alphanumeric() || this_cjk;
-        if keep && (current.is_empty() || this_cjk == cjk) {
-            current.push(ch);
-            cjk = this_cjk;
-        } else {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-            if keep {
-                current.push(ch);
-                cjk = this_cjk;
-            }
+        if start < index && (!keep || this_cjk != cjk) {
+            tokens.push(Spelling::new(&raw[start..index]));
+            start = index;
         }
+        if !keep {
+            start = index + ch.len_utf8();
+        }
+        cjk = this_cjk;
     }
-    if !current.is_empty() {
-        tokens.push(current);
+    if start < raw.len() {
+        tokens.push(Spelling::new(&raw[start..]));
     }
     tokens
 }
@@ -410,38 +459,49 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
-fn pinyin_key(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if let Some(py) = ch.to_pinyin() {
-            out.push_str(py.plain());
-        } else if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        }
+fn append_pinyin(out: &mut String, ch: char) {
+    if let Some(py) = ch.to_pinyin() {
+        out.push_str(py.plain());
+    } else if ch.is_ascii_alphanumeric() {
+        out.push(ch.to_ascii_lowercase());
     }
-    out
 }
 
-fn edit_distance(left: &str, right: &str) -> usize {
-    let left: Vec<char> = left.chars().collect();
+// Only nonzero distances within the threshold are considered near misses.
+fn close_edit(left: &str, right: &str, limit: usize) -> bool {
+    if left == right
+        || left.len().abs_diff(right.len()) > 4 * limit
+        || left.chars().count().abs_diff(right.chars().count()) > limit
+    {
+        return false;
+    }
     let right: Vec<char> = right.chars().collect();
-    if left.is_empty() {
-        return right.len();
-    }
-    if right.is_empty() {
-        return left.len();
-    }
     let mut previous: Vec<usize> = (0..=right.len()).collect();
-    let mut current = vec![0; right.len() + 1];
-    for (i, left_ch) in left.iter().enumerate() {
-        current[0] = i + 1;
-        for (j, right_ch) in right.iter().enumerate() {
-            let cost = if left_ch == right_ch { 0 } else { 1 };
-            current[j + 1] = (previous[j + 1] + 1).min(current[j] + 1).min(previous[j] + cost);
+    let mut current = vec![limit + 1; right.len() + 1];
+    for (i, left_ch) in left.chars().enumerate() {
+        // A match within the limit cannot stray farther than that many
+        // columns from the diagonal. Fence off stale cells from the prior row.
+        let row = i + 1;
+        let start = row.saturating_sub(limit).max(1);
+        let end = (row + limit).min(right.len());
+        current[start - 1] = if start == 1 { row } else { limit + 1 };
+        if end < right.len() {
+            current[end + 1] = limit + 1;
+        }
+        let mut best = current[start - 1];
+        for col in start..=end {
+            let cost = usize::from(left_ch != right[col - 1]);
+            current[col] = (previous[col] + 1)
+                .min(current[col - 1] + 1)
+                .min(previous[col - 1] + cost);
+            best = best.min(current[col]);
+        }
+        if best > limit {
+            return false;
         }
         std::mem::swap(&mut previous, &mut current);
     }
-    previous[right.len()]
+    previous[right.len()] <= limit
 }
 
 /// Merge imported terms into the existing list. The same spelling (case-sensitive,
@@ -667,7 +727,7 @@ fn alias_pattern(alias: &str) -> String {
         .map(regex::escape)
         .collect();
     let body = parts.join(r"\s+");
-    if alias.chars().all(|ch| ch.is_ascii()) {
+    if alias.is_ascii() {
         // The regex crate has no look-around. Keep the characters on either side.
         format!(r"(?i)(^|[^A-Za-z0-9_])({body})($|[^A-Za-z0-9_])")
     } else {
@@ -779,17 +839,79 @@ mod tests {
             word("Fnordix", &[], ""),
             word("中文", &[], ""),
         ];
-        let hit = analyze("please use quux widget today", &words);
+        let hits = analyze_history(
+            [
+                "please use quux widget today",
+                "please use QuuxWiget today",
+                "这是中闻测试",
+            ],
+            &words,
+        );
+        let hit = &hits[0];
         assert_eq!(hit.applied, vec!["QuuxWidget".to_string()]);
         assert!(!hit.possible.iter().any(|item| item == "QuuxWidget"));
 
-        let miss = analyze("please use QuuxWiget today", &words);
+        let miss = &hits[1];
         assert!(miss.applied.is_empty());
         assert!(miss.possible.iter().any(|item| item == "QuuxWidget"));
 
-        let homophone = analyze("这是中闻测试", &words);
+        let homophone = &hits[2];
         assert!(homophone.possible.iter().any(|item| item == "中文"));
         assert!(homophone.applied.is_empty());
+    }
+
+    #[test]
+    fn near_misses_require_a_nonzero_distance_within_the_limit() {
+        assert!(!close_edit("same", "same", 2));
+        assert!(close_edit("abcde", "abcd", 1));
+        assert!(close_edit("abcd", "abcde", 1));
+        assert!(close_edit("🙂项目A", "项目A", 1));
+        assert!(close_edit("ab中文cd", "中文cde", 3));
+        assert!(!close_edit("ab中文cd", "中文cde", 2));
+        assert!(!close_edit("unrelated", "different", 3));
+    }
+
+    #[test]
+    fn history_checks_each_word_against_the_original_transcript() {
+        let words = [
+            word("Beta", &["alpha", "beta"], ""),
+            word("Gamma", &["Beta"], ""),
+            word("$1", &[], r"al(pha)"),
+            word("Beta", &["alpha"], ""),
+        ];
+        let hits = analyze_history(["alpha!", "Beta", "alphabet", ""], &words);
+        assert_eq!(hits[0].applied, ["Beta", "$1"]);
+        assert_eq!(hits[1].applied, ["Gamma"]);
+        assert_eq!(hits[2].applied, ["$1"]);
+        assert_eq!(hits[3], DictionaryHit::default());
+        assert_eq!(analyze_history(["alpha"], &[]), [DictionaryHit::default()]);
+        assert!(analyze_history([], &words).is_empty());
+    }
+
+    #[test]
+    fn history_keeps_unicode_windows_and_caps_only_possible_hits() {
+        let words = [
+            word("中文", &[], ""),
+            word("中文", &[], ""),
+            word("中甲", &[], ""),
+            word("中乙", &[], ""),
+            word("中丙", &[], ""),
+            word("中丁", &[], ""),
+            word("中戊", &[], ""),
+            word("中己", &[], ""),
+            word("Project", &["proj"], ""),
+        ];
+        let hits = analyze_history(["🌍中闻，proj", "中文"], &words);
+        assert_eq!(
+            hits[0].possible,
+            ["中文", "中甲", "中乙", "中丙", "中丁", "中戊"]
+        );
+        assert_eq!(hits[0].applied, ["Project"]);
+        assert!(!hits[1].possible.iter().any(|item| item == "中文"));
+
+        // Two substitutions. Only the pinyin of the window matches.
+        let hits = analyze_history(["请看🙂忠闻！"], &[word("中文", &[], "")]);
+        assert_eq!(hits[0].possible, ["中文"]);
     }
 
     #[test]

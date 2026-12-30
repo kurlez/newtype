@@ -3,6 +3,9 @@
 //! Dictionary spellings are masked first, so a term is never edited.
 //! The log for this pass must not include the transcript.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use super::hotwords::Hotword;
 
 const KEEP_WORDS: &[&str] = &["啊哈", "哦耶"];
@@ -29,59 +32,53 @@ pub fn clean(text: &str, words: &[Hotword]) -> String {
     unmask(&current, &slots)
 }
 
-fn protected_phrases(words: &[Hotword]) -> Vec<String> {
-    let mut phrases: Vec<String> = KEEP_WORDS.iter().map(|item| (*item).to_string()).collect();
-    for word in words {
-        let canonical = word.canonical.trim();
-        if canonical.chars().count() >= 1 {
-            phrases.push(canonical.to_string());
-        }
-        for alias in &word.aliases {
-            let alias = alias.trim();
-            if !alias.is_empty() {
-                phrases.push(alias.to_string());
-            }
+fn protected_phrases(words: &[Hotword]) -> HashMap<char, Vec<&str>> {
+    let mut phrases = HashMap::<char, Vec<&str>>::new();
+    let terms = words.iter().flat_map(|word| {
+        std::iter::once(word.canonical.as_str()).chain(word.aliases.iter().map(String::as_str))
+    });
+    for phrase in KEEP_WORDS.iter().copied().chain(terms).map(str::trim) {
+        if let Some(first) = phrase.chars().next() {
+            phrases.entry(first).or_default().push(phrase);
         }
     }
-    phrases.sort_by_key(|item| std::cmp::Reverse(item.chars().count()));
-    phrases.dedup();
+    for group in phrases.values_mut() {
+        // If two phrases match at the same position, one is a prefix of the
+        // other. Sorting by byte length is enough to choose the longer one.
+        group.sort_unstable_by_key(|phrase| std::cmp::Reverse((phrase.len(), *phrase)));
+        group.dedup();
+    }
     phrases
 }
 
-fn mask(text: &str, words: &[Hotword]) -> (String, Vec<String>) {
+fn mask<'a>(text: &str, words: &'a [Hotword]) -> (String, Vec<&'a str>) {
     let phrases = protected_phrases(words);
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut slots = Vec::new();
-    let mut index = 0;
-    while index < chars.len() {
-        let mut matched: Option<&str> = None;
-        for phrase in &phrases {
-            let phrase_chars: Vec<char> = phrase.chars().collect();
-            if phrase_chars.is_empty() || index + phrase_chars.len() > chars.len() {
-                continue;
-            }
-            if chars[index..index + phrase_chars.len()] == phrase_chars[..] {
-                matched = Some(phrase.as_str());
-                break;
-            }
-        }
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        let matched = phrases.get(&ch).and_then(|group| {
+            group
+                .iter()
+                .copied()
+                .find(|phrase| rest.starts_with(*phrase))
+        });
         if let Some(phrase) = matched {
             let slot = slots.len();
-            slots.push(phrase.to_string());
+            slots.push(phrase);
             out.push('\u{E000}');
             out.push_str(&slot.to_string());
             out.push('\u{E001}');
-            index += phrase.chars().count();
+            rest = &rest[phrase.len()..];
         } else {
-            out.push(chars[index]);
-            index += 1;
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
     }
     (out, slots)
 }
 
-fn unmask(text: &str, slots: &[String]) -> String {
+fn unmask(text: &str, slots: &[&str]) -> String {
     let mut out = String::new();
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0;
@@ -276,8 +273,12 @@ fn strip_sentence_particle(sentence: &str, delimiter: Option<char>) -> String {
 }
 
 fn strip_english(text: &str) -> String {
-    let like = regex::Regex::new(r"(?i),\s*like\s*,").expect("like");
-    let fillers = regex::Regex::new(r"(?i)(^|[\s,])(um|uh|er|hmm|hm|you know)([\s,]|$)").expect("fillers");
+    static LIKE: OnceLock<regex::Regex> = OnceLock::new();
+    static FILLERS: OnceLock<regex::Regex> = OnceLock::new();
+    let like = LIKE.get_or_init(|| regex::Regex::new(r"(?i),\s*like\s*,").expect("like"));
+    let fillers = FILLERS.get_or_init(|| {
+        regex::Regex::new(r"(?i)(^|[\s,])(um|uh|er|hmm|hm|you know)([\s,]|$)").expect("fillers")
+    });
     let mut current = like.replace_all(text, ",").into_owned();
     loop {
         let next = fillers.replace_all(&current, |caps: &regex::Captures| {
@@ -415,6 +416,18 @@ mod tests {
         for (input, expected) in cases {
             check(input, expected);
         }
+    }
+
+    #[test]
+    fn masking_prefers_the_longest_term_or_alias_at_each_boundary() {
+        let mut company = word(" 啊哈公司 ");
+        company.aliases = vec!["啊哈".into(), " 嗯哼🙂 ".into(), " ".into()];
+        let words = [word("嗯哼"), company, word("啊哈公司")];
+        let input = "🙂啊哈公司嗯哼🙂哦耶啊哈公司";
+        let (masked, slots) = mask(input, &words);
+        assert_eq!(slots, ["啊哈公司", "嗯哼🙂", "哦耶", "啊哈公司"]);
+        assert_eq!(unmask(&masked, &slots), input);
+        assert_eq!(clean(input, &words), input);
     }
 
     #[test]

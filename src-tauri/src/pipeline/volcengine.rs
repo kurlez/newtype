@@ -93,23 +93,24 @@ pub fn request_json(terms: &[String]) -> Value {
     })
 }
 
-pub fn client_frames(terms: &[String], pcm: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+// Compress each 200 ms block when it is sent. A long recording should not
+// need a second copy of all its PCM or a backlog of compressed frames.
+fn client_frames<'a>(
+    terms: &[String],
+    pcm: &'a [u8],
+) -> Result<impl Iterator<Item = Result<Vec<u8>, String>> + 'a, String> {
     let body = serde_json::to_vec(&request_json(terms)).map_err(|err| err.to_string())?;
-    let mut frames = vec![frame(FULL_CLIENT, 0, JSON_SERIAL, GZIP, &gzip(&body)?)];
-    let chunk = 6_400usize;
-    if pcm.is_empty() {
-        frames.push(frame(AUDIO_ONLY, FLAG_LAST, 0, GZIP, &gzip(&[])?));
-        return Ok(frames);
-    }
-    let mut offset = 0;
-    while offset < pcm.len() {
-        let end = (offset + chunk).min(pcm.len());
-        let last = end == pcm.len();
-        let flags = if last { FLAG_LAST } else { 0 };
-        frames.push(frame(AUDIO_ONLY, flags, 0, GZIP, &gzip(&pcm[offset..end])?));
-        offset = end;
-    }
-    Ok(frames)
+    let request = frame(FULL_CLIENT, 0, JSON_SERIAL, GZIP, &gzip(&body)?);
+    const CHUNK: usize = 6_400;
+    // Even an empty clip needs one final audio frame.
+    let count = pcm.len().div_ceil(CHUNK).max(1);
+    let audio = (0..count).map(move |index| {
+        let start = index * CHUNK;
+        let end = (start + CHUNK).min(pcm.len());
+        let flags = if end == pcm.len() { FLAG_LAST } else { 0 };
+        Ok(frame(AUDIO_ONLY, flags, 0, GZIP, &gzip(&pcm[start..end])?))
+    });
+    Ok(std::iter::once(Ok(request)).chain(audio))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,13 +176,13 @@ pub fn parse_server_frame(bytes: &[u8]) -> Result<ServerEvent, String> {
 pub fn transcribe_wav(auth: &VolcAuth, terms: &[String], wav: &[u8]) -> Result<String, String> {
     egress::authorize(Purpose::Cloud)?;
     let pcm = pcm_from_wav(wav)?;
-    let frames = client_frames(terms, &pcm)?;
+    let frames = client_frames(terms, pcm)?;
     let pairs = header_pairs(auth)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| format!("Could not start the Volcengine client: {err}"))?;
-    runtime.block_on(exchange(&pairs, &frames))
+    runtime.block_on(exchange(&pairs, frames))
 }
 
 pub fn test_connection(auth: &VolcAuth) -> Result<String, String> {
@@ -213,9 +214,13 @@ pub fn test_connection(auth: &VolcAuth) -> Result<String, String> {
     Ok(format!("Connected. Volcengine accepted the handshake ({err})."))
 }
 
-async fn exchange(pairs: &[(&'static str, String)], frames: &[Vec<u8>]) -> Result<String, String> {
+async fn exchange(
+    pairs: &[(&'static str, String)],
+    frames: impl Iterator<Item = Result<Vec<u8>, String>>,
+) -> Result<String, String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+    use tokio_tungstenite::tungstenite::Message;
     let mut request = ENDPOINT
         .into_client_request()
         .map_err(|err| format!("Could not build the Volcengine request: {err}"))?;
@@ -235,7 +240,7 @@ async fn exchange(pairs: &[(&'static str, String)], frames: &[Vec<u8>]) -> Resul
         .map_err(|err| format!("Could not reach Volcengine speech: {err}"))?;
     for frame in frames {
         socket
-            .send(tokio_tungstenite::tungstenite::Message::Binary(frame.clone().into()))
+            .send(Message::Binary(frame?.into()))
             .await
             .map_err(|err| format!("Could not send audio to Volcengine: {err}"))?;
     }
@@ -243,8 +248,8 @@ async fn exchange(pairs: &[(&'static str, String)], frames: &[Vec<u8>]) -> Resul
     while let Some(message) = socket.next().await {
         let message = message.map_err(|err| format!("Volcengine speech closed: {err}"))?;
         let bytes = match message {
-            tokio_tungstenite::tungstenite::Message::Binary(bytes) => bytes.to_vec(),
-            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+            Message::Binary(bytes) => bytes,
+            Message::Close(_) => break,
             _ => continue,
         };
         let event = parse_server_frame(&bytes)?;
@@ -321,7 +326,7 @@ fn error_text(payload: &[u8]) -> String {
     String::from_utf8_lossy(payload).chars().take(180).collect()
 }
 
-pub fn pcm_from_wav(bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn pcm_from_wav(bytes: &[u8]) -> Result<&[u8], String> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("Volcengine speech expected a WAV recording.".into());
     }
@@ -332,7 +337,7 @@ pub fn pcm_from_wav(bytes: &[u8]) -> Result<Vec<u8>, String> {
         let start = offset + 8;
         let end = start.saturating_add(size).min(bytes.len());
         if id == b"data" {
-            return Ok(bytes[start..end].to_vec());
+            return Ok(&bytes[start..end]);
         }
         offset = end + (size % 2);
     }
@@ -340,10 +345,7 @@ pub fn pcm_from_wav(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn silent_wav() -> Vec<u8> {
-    super::audio::encode_wav_16k(&super::audio::AudioClip {
-        samples: vec![0.0; 1600],
-        sample_rate: 16_000,
-    })
+    super::audio::encode_wav_16k(&[0.0; 1600])
 }
 
 fn request_id() -> String {
@@ -407,11 +409,33 @@ mod tests {
         assert_eq!(words[0]["word"], "Zorblax Prime");
         assert_eq!(words[1]["word"], "青岚计划");
         assert!(!context.contains("doubao-seed-asr"));
-        let frames = client_frames(&["Fnordix".into()], &[0u8; 100]).unwrap();
-        assert!(frames.len() >= 2);
-        assert_eq!(frames[0][0], 0x11);
-        assert_eq!(frames[0][1] >> 4, FULL_CLIENT);
-        assert_eq!(frames.last().unwrap()[1] & 0x0f, FLAG_LAST);
+    }
+
+    #[test]
+    fn frame_stream_preserves_pcm_and_marks_only_the_last_block() {
+        for len in [0, 1, 3_200, 3_201, 6_400] {
+            let samples: Vec<_> = (0..len).map(|i| (i % 17) as f32 / 17.0).collect();
+            let wav = super::super::audio::encode_wav_16k(&samples);
+            let pcm = pcm_from_wav(&wav).unwrap();
+            assert_eq!(pcm, &wav[44..]);
+            let mut frames = client_frames(&["Fnordix".into()], pcm).unwrap();
+            let first = frames.next().unwrap().unwrap();
+            assert_eq!(first[0], 0x11);
+            assert_eq!(first[1] >> 4, FULL_CLIENT);
+            let mut decoded = Vec::new();
+            let mut last = false;
+            for block in frames {
+                assert!(!last);
+                let block = block.unwrap();
+                assert_eq!(block[1] >> 4, AUDIO_ONLY);
+                last = block[1] & FLAG_LAST != 0;
+                let bytes = gunzip(&block[8..]).unwrap();
+                assert_eq!(bytes.len(), (pcm.len() - decoded.len()).min(6_400));
+                decoded.extend_from_slice(&bytes);
+            }
+            assert!(last);
+            assert_eq!(decoded, pcm);
+        }
     }
 
     #[test]

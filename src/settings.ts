@@ -72,6 +72,7 @@ const DICTATE_KEYS: Array<[string, string, string]> = [
 const root = document.querySelector<HTMLDivElement>("#app");
 let snap: Snapshot = previewSnapshot;
 let history: HistoryEntry[] = [];
+let historyRequest = 0;
 let notice = "";
 let preview = false;
 let remoteModels: string[] = [];
@@ -301,8 +302,18 @@ function syncTranslucency(): void {
 
 async function reload(): Promise<void> {
   snap = await call<Snapshot>("dictation_snapshot");
-  history = await call<HistoryEntry[]>("dictation_history");
+  await refreshHistory();
   paint();
+}
+
+async function refreshHistory(): Promise<void> {
+  // Dictionary analysis runs off the UI thread. An older response must
+  // never bring back a row that was deleted while it was running.
+  const request = ++historyRequest;
+  const rows = await call<HistoryEntry[]>("dictation_history");
+  if (request === historyRequest) {
+    history = rows;
+  }
 }
 
 function refreshChrome(): void {
@@ -1402,6 +1413,7 @@ async function clearHistory(): Promise<void> {
     return;
   }
   await call("dictation_clear_history");
+  historyRequest += 1;
   history = [];
   paint();
 }
@@ -1437,7 +1449,7 @@ async function rerunHistory(id: string): Promise<void> {
   }
   try {
     notice = await call<string>("dictation_rerun_history", { id });
-    history = await call<HistoryEntry[]>("dictation_history");
+    await refreshHistory();
   } catch (error) {
     notice = String(error);
   }
@@ -1468,7 +1480,7 @@ async function deleteHistory(id: string): Promise<void> {
     return;
   }
   await call("dictation_delete_history", { id });
-  history = await call<HistoryEntry[]>("dictation_history");
+  await refreshHistory();
   paint();
 }
 

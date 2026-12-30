@@ -223,6 +223,7 @@ export const previewSnapshot: Snapshot = {
   routeNotice: "",
   connectivity: "Checking the configured cloud provider.",
   phase: "idle",
+  latestHistoryId: "1",
   version: "0.1.0-dev.0+preview",
   devKeyStore: false,
   local: {
