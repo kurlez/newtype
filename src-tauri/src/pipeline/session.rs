@@ -89,21 +89,19 @@ pub fn dispatch(
         return failed(decision.label, message, "", "", true, log);
     }
 
+    // The local closure owns the unquantized PCM. Keep it through the upload
+    // only if a failed request can actually retry on this computer.
+    let fallback =
+        (preference == RoutePreference::CloudDefault && local_asr_ready).then_some(local_audio);
     let transcript = match cloud_asr(wav) {
         Ok(text) => text,
         Err(err) => {
-            return recover_audio(
-                preference,
-                local_asr_ready,
-                wav,
-                &err,
-                on_event,
-                local_audio,
-                log,
-            );
+            return recover_audio(preference, wav, &err, on_event, fallback, log);
         }
     };
 
+    // Rewrite retries only need the transcript.
+    drop(fallback);
     match cloud_rewrite(&transcript) {
         Ok(body) => done(PathLabel::Cloud, RouteReason::OnlineCloud, Via::Cloud, body, "", false, log),
         Err(err) => recover_rewrite(
@@ -121,14 +119,13 @@ pub fn dispatch(
 
 fn recover_audio(
     preference: RoutePreference,
-    local_asr_ready: bool,
     wav: &[u8],
     err: &str,
     on_event: &dyn Fn(&str),
-    local_audio: impl FnOnce(&[u8]) -> Result<FinishedText, String>,
+    fallback: Option<impl FnOnce(&[u8]) -> Result<FinishedText, String>>,
     mut log: Vec<String>,
 ) -> Outcome {
-    if preference == RoutePreference::CloudDefault && local_asr_ready {
+    if let Some(local_audio) = fallback {
         let reason = failure_clause(err);
         let line = format!(
             "route cloud speech failed ({reason}); retrying the same recording on the local model"
@@ -364,6 +361,42 @@ mod tests {
             text: value.into(),
             used_fallback: false,
             reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn fallback_audio_lives_only_as_long_as_it_can_be_used() {
+        use std::rc::Rc;
+        for (preference, ready, needs_audio) in [
+            (RoutePreference::CloudOnly, true, false),
+            (RoutePreference::CloudDefault, false, false),
+            (RoutePreference::CloudDefault, true, true),
+        ] {
+            let pcm = Rc::new(vec![0.1_f32]);
+            let watch = Rc::downgrade(&pcm);
+            let outcome = dispatch(
+                preference,
+                cloud_decision(),
+                ready,
+                true,
+                b"wav",
+                &|_| {},
+                |_| {
+                    assert_eq!(watch.upgrade().is_some(), needs_audio);
+                    Ok("hello".into())
+                },
+                |raw| {
+                    assert!(watch.upgrade().is_none());
+                    Ok(text(raw))
+                },
+                move |_| {
+                    drop(pcm);
+                    panic!("cloud recognition succeeded")
+                },
+                |_| unreachable!(),
+                |_| unreachable!(),
+            );
+            assert!(matches!(outcome, Outcome::Done(_)));
         }
     }
 

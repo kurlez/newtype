@@ -1,4 +1,4 @@
-//! Local dictation: resample, Silero, on-device speech, hot words, local rewrite.
+//! Local dictation: Silero, on-device speech, hot words, local rewrite.
 //!
 //! This module does not import the cloud client. A local or strict-offline
 //! preference must not be able to send audio by calling into here.
@@ -6,7 +6,7 @@
 //! Automatic offline fallback and same-recording retry are decided before
 //! this file is called. Nothing here opens a cloud connection.
 
-use super::audio::{self, AudioClip};
+use super::audio;
 use super::engines::Engines;
 use super::hotkey::OsKind;
 use super::hotwords::Hotword;
@@ -36,7 +36,7 @@ pub fn refuses_network(preference: RoutePreference) -> bool {
 pub fn run(
     hub: &Engines,
     os: OsKind,
-    clip: AudioClip,
+    samples_16k: Vec<f32>,
     asr_id: &str,
     llm_id: &str,
     llm_ready: bool,
@@ -45,25 +45,26 @@ pub fn run(
     app_context: &str,
     report: &dyn Fn(&str),
 ) -> Result<LocalOutcome, String> {
-    let samples = audio::pcm_16k(&clip);
-    if audio::is_silent(&samples) {
+    if audio::is_silent(&samples_16k) {
         return Err("No speech detected. Nothing was inserted.".into());
     }
-    let (speech, vad_note) = match vad::trim_silence(&silero_path(hub), &samples) {
-        Ok(trimmed) if !trimmed.is_empty() && !audio::is_silent(&trimmed) => (trimmed, String::new()),
+    let (speech, vad_note) = match vad::trim_silence(&silero_path(hub), &samples_16k) {
+        Ok(trimmed) if !audio::is_silent(&trimmed) => {
+            drop(samples_16k);
+            (trimmed, String::new())
+        }
         Ok(_) => return Err("No speech detected after trimming silence. Nothing was inserted.".into()),
         Err(err) => {
             crate::diag::record("silero vad unavailable, using the whole recording");
-            (samples, format!("{err} The whole recording was recognized."))
+            (
+                samples_16k,
+                format!("{err} The whole recording was recognized."),
+            )
         }
     };
-    let wav = audio::encode_wav_16k(&AudioClip {
-        samples: speech.clone(),
-        sample_rate: 16_000,
-    });
     let mut engine = asr_id.to_string();
     let mut note = vad_note;
-    let transcript = match hub.transcribe(&engine, &speech, &wav, report) {
+    let transcript = match hub.transcribe(&engine, &speech, report) {
         Ok(text) => text,
         Err(err) if engine == ASR_17 && library::engine_ready(hub.root(), ASR_06, os) => {
             report("1.7B failed. Trying Qwen3-ASR 0.6B on this computer.");
@@ -72,11 +73,12 @@ pub fn run(
                 note.push(' ');
             }
             note.push_str("1.7B failed, so 0.6B was used.");
-            hub.transcribe(&engine, &speech, &wav, report)
+            hub.transcribe(&engine, &speech, report)
                 .map_err(|second| format!("{err} The 0.6B fallback also failed: {second}"))?
         }
         Err(err) => return Err(err),
     };
+    drop(speech);
     let finished = finish_after_transcript(
         &transcript,
         hub,
